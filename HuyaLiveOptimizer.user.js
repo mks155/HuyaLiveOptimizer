@@ -3,7 +3,7 @@
 // @namespace    https://github.com/mks155
 // @homepageURL  https://github.com/mks155/HuyaLiveOptimizer
 // @icon         https://raw.githubusercontent.com/mks155/HuyaLiveOptimizer/main/docs/icon.svg
-// @version      2.7.2
+// @version      2.7.5
 // @description  虎牙直播间一站式增强：免扫码高画质、自动最高清晰度与观影模式；弹幕 +1 复读、↑↓ 发送历史、自动配色；粉丝团自动打卡；广告与主播推荐拦截；直播时移（←/→ 快退快进、R 回直播）；整站暗色等功能
 // @author       mks155
 // @copyright    2025, mks155 (https://github.com/mks155)
@@ -72,8 +72,8 @@
 
     const MAX_TRIES = 3;
 
-    const FANS_BADGE_DELAY = 15000;
-    const FANS_CHECKIN_DELAY = 30000;
+    const FANS_BADGE_DELAY = 10000;
+    const FANS_CHECKIN_DELAY = 15000;
     const FANS_BADGE_RETRY = 6000;
 
     // 单轮 attempt 可长达十几秒，MAX_TRIES 之外另留墙钟兜底
@@ -2813,6 +2813,16 @@ ul.player-gift-right>li{float:none!important;flex:0 0 auto!important}
             '.new-reward-ab-container .video-container{animation:none!important;width:100%!important;height:100%!important;margin:0!important}\n' +
             '.new-reward-ab-container.video-out .video-container{animation:none!important}'
     };
+    // 贴片/公屏广告的画面是 <video class="ab-video">，藏在 .pre-ab-new-wrap 或
+    // #public-screen-ab 里。隐藏容器拦不住声音，广告照样出音，所以逐个掐静音。
+    // 只认 .ab-video：前置广告会把 #hy-video（直播画面）挪进 .pre-ab-new-wrap 或
+    // .new-reward-ab-container，按容器取 video 会把直播一起静音。
+    const AD_MEDIA_SELECTOR = [
+        '.pre-ab-new-wrap .ab-video', '.pre-ab-new-wrap audio',
+        '#public-screen-ab .ab-video', 'video.ab-video', 'audio.ab-video'
+    ].join(',');
+    const REC_MEDIA_SELECTOR = '.new-reward-ab-container .ab-video,.new-reward-ab-container audio';
+
     let adGuardState = { ad: true, rec: true };
 
     function applyAdGuardSettings(settings) {
@@ -2915,29 +2925,167 @@ ul.player-gift-right>li{float:none!important;flex:0 0 auto!important}
         return true;
     }
 
-    function muteRewardMedia(media) {
-        if (!media || media.muted) return;
+    /** muted 才是硬静音：广告只按音量调，改回 muted=false 才会出声 */
+    function muteAdMedia(media) {
+        if (!media || media.muted) return false;
         media.muted = true;
         try {
             media.volume = 0;
         } catch (e) {
         }
+        return true;
+    }
+
+    /** 直播画面本身，被广告挪进容器也不算广告媒体 */
+    function isLiveMedia(media) {
+        return !!media && (media.id === 'hy-video' || !!media.closest('#player-video'));
+    }
+
+    function isAdMedia(media) {
+        return !!(media && media.matches && adGuardState.ad && !isLiveMedia(media) && media.matches(AD_MEDIA_SELECTOR));
+    }
+
+    function isRecMedia(media) {
+        return !!(media && media.matches && adGuardState.rec && !isLiveMedia(media) && media.matches(REC_MEDIA_SELECTOR));
+    }
+
+    function muteMediaByGroup(media) {
+        if (isAdMedia(media) || isRecMedia(media)) muteAdMedia(media);
+    }
+
+    // ---------- 广告后音量还原 ----------
+    // 官方广告流程会把直播音量压到 0（vplayer.js 里 volume=0 + muted=true），
+    // 有的分支还原不全，还会把 0 写进 SoundValue 存下来，于是一直没声音。
+    // 这里记住广告前的音量，广告收场后照原值补回去。
+    const VOL_BAR_MIN = 2;
+    const VOL_BAR_MAX = 85;
+    let volBeforeAd = 0;
+    let volLastPositiveAt = 0;
+    let volTouchedAt = 0;
+    let adPhasePrev = false;
+    let adPhaseStartedAt = 0;
+    let adPhaseEndedAt = 0;
+    let volRestoreTimer = 0;
+
+    function makeMouseEvent(type, opts) {
+        const win = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
+        const Ctor = (win && win.MouseEvent) || MouseEvent;
+        return new Ctor(type, opts);
+    }
+
+    /** 音量条 2..85px 对应 0..100，读不到就返回 -1 */
+    function readPlayerVolume() {
+        const bar = document.querySelector('.sound-bar');
+        const px = bar ? parseFloat(bar.style.width) : NaN;
+        if (!isFinite(px)) return -1;
+        const raw = (px - VOL_BAR_MIN) / (VOL_BAR_MAX - VOL_BAR_MIN) * 100;
+        return Math.max(0, Math.min(100, Math.round(raw)));
+    }
+
+    /** 走官方音量条：按下落在滑块上再挪到目标值，UI 和内核音量一起变。
+     *  指针落点比滑块实测差几个像素（皮肤内边距），所以拖一次量一次、按偏差回拖一次。 */
+    function writePlayerVolume(volume) {
+        const prog = document.querySelector('.sound-progress');
+        const thumb = document.querySelector('.sound-progress .sound-btn');
+        if (!prog || !thumb) return false;
+        const rect = prog.getBoundingClientRect();
+        if (!rect.width) return false;
+        const want = Math.max(0, Math.min(100, Math.round(volume)));
+        const y = rect.y + rect.height / 2;
+        const pxOf = (v) => VOL_BAR_MIN + Math.max(0, Math.min(100, v)) / 100 * (VOL_BAR_MAX - VOL_BAR_MIN);
+        const drag = (px) => {
+            const cur = parseFloat(thumb.style.left) || VOL_BAR_MIN;
+            prog.dispatchEvent(makeMouseEvent('mousedown', {
+                bubbles: true, cancelable: true, clientX: rect.x + cur, clientY: y, button: 0, buttons: 1
+            }));
+            document.dispatchEvent(makeMouseEvent('mousemove', {
+                bubbles: true, clientX: rect.x + px, clientY: y, buttons: 1
+            }));
+            document.dispatchEvent(makeMouseEvent('mouseup', {
+                bubbles: true, clientX: rect.x + px, clientY: y, buttons: 0
+            }));
+        };
+        let offset = 0;
+        for (let i = 0; i < 4; i++) {
+            const got = readPlayerVolume();
+            if (got >= 0 && Math.abs(got - want) <= 2) return true;
+            const targetPx = pxOf(want);
+            drag(targetPx + offset);
+            const now = readPlayerVolume();
+            if (now >= 0 && Math.abs(now - want) <= 2) return true;
+            offset += targetPx - pxOf(now);
+        }
+        return readPlayerVolume() > 0;
+    }
+
+    /** 播放器控件会自动隐藏，隐藏时量不到尺寸，先晃一下鼠标把它叫出来 */
+    function wakePlayerControls() {
+        const wrap = document.querySelector('#player-wrap') || document.querySelector('#videoContainer');
+        const rect = wrap && wrap.getBoundingClientRect();
+        if (!rect || !rect.width) return;
+        document.dispatchEvent(makeMouseEvent('mousemove', {
+            bubbles: true, clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height * 0.8
+        }));
+    }
+
+    /** 贴片 / 主播优选双屏广告的存在期，这段时间官方在动音量，别插手 */
+    function isAdVolumePhase() {
+        return !!(document.querySelector('.pre-ab-new-wrap') || document.querySelector('.new-reward-ab-container'));
+    }
+
+    function guardPlayerVolume() {
+        const vol = readPlayerVolume();
+        if (vol < 0) return;
+        const adPhase = isAdVolumePhase();
+        if (!adPhasePrev && adPhase) adPhaseStartedAt = Date.now();
+        if (adPhasePrev && !adPhase) adPhaseEndedAt = Date.now();
+        adPhasePrev = adPhase;
+        if (adPhase) return;
+
+        const afterAd = Date.now() - adPhaseEndedAt < 15000;
+        if (vol > 0) {
+            volBeforeAd = vol;
+            volLastPositiveAt = Date.now();
+            // 音量条还在、只是直播元素被静音了：直接解静音
+            if (!afterAd) return;
+            const media = document.getElementById('hy-video');
+            if (!media || !media.muted) return;
+            const act = navigator.userActivation;
+            if (act && !act.hasBeenActive) return;
+            media.muted = false;
+            if (!media.volume) media.volume = vol / 100;
+            log('广告后已解除直播静音');
+            return;
+        }
+
+        if (!afterAd || volBeforeAd <= 0 || volRestoreTimer) return;
+        // 用户自己在广告期间关的音量，不要抢
+        if (volTouchedAt > adPhaseStartedAt) return;
+        // 广告开始前用户就已经静音/拉到 0，也别替他打开
+        if (volTouchedAt > volLastPositiveAt) return;
+        volRestoreTimer = setTimeout(() => {
+            volRestoreTimer = 0;
+            if (readPlayerVolume() !== 0 || isAdVolumePhase()) return;
+            wakePlayerControls();
+            setTimeout(() => {
+                if (readPlayerVolume() !== 0 || isAdVolumePhase()) return;
+                if (writePlayerVolume(volBeforeAd)) log('广告后音量已还原', volBeforeAd);
+            }, 150);
+        }, 2000);
     }
 
     /** 新插入的广告音视频立刻静音，不等 200ms 节流 */
-    function muteFreshRewardMedia(records) {
-        if (!adGuardState.rec) return;
+    function muteFreshAdMedia(records) {
+        if (!adGuardState.ad && !adGuardState.rec) return;
         records.forEach((rec) => {
             rec.addedNodes.forEach((node) => {
                 if (node.nodeType !== 1) return;
-                if (node.tagName === 'VIDEO' || node.tagName === 'AUDIO') {
-                    if (node.closest('.new-reward-ab-container')) muteRewardMedia(node);
+                if (node.matches && node.matches('video,audio')) {
+                    muteMediaByGroup(node);
                     return;
                 }
                 if (!node.querySelectorAll) return;
-                node.querySelectorAll('video,audio').forEach((media) => {
-                    if (media.closest('.new-reward-ab-container')) muteRewardMedia(media);
-                });
+                node.querySelectorAll('video,audio').forEach(muteMediaByGroup);
             });
         });
     }
@@ -2951,9 +3099,13 @@ ul.player-gift-right>li{float:none!important;flex:0 0 auto!important}
                 if (isAdFrameUrl(frame.getAttribute('src') || frame.src)) blankAdFrame(frame);
             });
 
-            // 前置贴片：只点「跳过」，等它自己收场
+            // 前置贴片：点「跳过」+ 静音。它的画面会随官方 8s 倒计时收场，
+            // 广告节点必须留着，删了 #hy-video 回不去 #player-video
             const preAd = document.querySelector('.pre-ab-new-wrap');
             if (preAd) tryClick(preAd.querySelector('.ab-skip'), 6);
+
+            // 贴片、公屏广告的 <video class="ab-video">：容器隐藏也照出声音，统一个个静音
+            document.querySelectorAll(AD_MEDIA_SELECTOR).forEach(muteAdMedia);
 
             // 右侧公屏广告
             const sideAd = document.querySelector('#public-screen-ab');
@@ -2978,8 +3130,10 @@ ul.player-gift-right>li{float:none!important;flex:0 0 auto!important}
 
             // 主播优选双屏广告：广告牌已由 CSS 隐藏，这里把它的声音掐掉；
             // 画面留着让它自己播完，官方清理时才会把 #player-video 还回去
-            document.querySelectorAll('.new-reward-ab-container video,.new-reward-ab-container audio').forEach(muteRewardMedia);
+            document.querySelectorAll(REC_MEDIA_SELECTOR).forEach(muteAdMedia);
         }
+
+        if (adGuardState.ad || adGuardState.rec) guardPlayerVolume();
     }
 
     function startAdGuard() {
@@ -3002,11 +3156,22 @@ ul.player-gift-right>li{float:none!important;flex:0 0 auto!important}
             }, wait);
         }
         new MutationObserver((records) => {
-            muteFreshRewardMedia(records);
+            muteFreshAdMedia(records);
             schedule();
         }).observe(document.documentElement, {
             childList: true, subtree: true, attributes: true, attributeFilter: ['src']
         });
+        // 广告会自己调音量，但 muted 只有它显式改才会失效；真改了就在这次事件里补回去
+        document.addEventListener('volumechange', (e) => {
+            muteMediaByGroup(e.target);
+        }, true);
+        // 用户自己动过音量（含静音按钮、拖音量条）就别再替他还原
+        const noteVolumeTouch = (e) => {
+            const el = e.target;
+            if (el && el.closest && el.closest('.sound-progress,#player-sound-btn')) volTouchedAt = Date.now();
+        };
+        document.addEventListener('pointerdown', noteVolumeTouch, true);
+        document.addEventListener('click', noteVolumeTouch, true);
         setInterval(() => {
             if (!document.hidden) sweepAds();
         }, 2000);
