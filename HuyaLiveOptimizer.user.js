@@ -3,7 +3,7 @@
 // @namespace    https://github.com/mks155
 // @homepageURL  https://github.com/mks155/HuyaLiveOptimizer
 // @icon         https://raw.githubusercontent.com/mks155/HuyaLiveOptimizer/main/docs/icon.svg
-// @version      2.7.5
+// @version      2.7.6
 // @description  虎牙直播间一站式增强：免扫码高画质、自动最高清晰度与观影模式；弹幕 +1 复读、↑↓ 发送历史、自动配色；粉丝团自动打卡；广告与主播推荐拦截；直播时移（←/→ 快退快进、R 回直播）；整站暗色等功能
 // @author       mks155
 // @copyright    2025, mks155 (https://github.com/mks155)
@@ -15,7 +15,7 @@
 // @resource     icon https://raw.githubusercontent.com/mks155/HuyaLiveOptimizer/main/docs/icon.svg
 // @license      Apache-2.0
 // @noframes
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
@@ -609,7 +609,7 @@ ul.player-gift-right>li{float:none!important;flex:0 0 auto!important}
    前置贴片 .pre-ab-new-wrap 不在列：它内部挂着 #player-video，藏了会连画面一起没 */
 [data-hlo-ad-hide]{display:none!important}
 `;
-        document.head.appendChild(style);
+        (document.head || document.documentElement).appendChild(style);
     }
 
     function extractDanmuText(item) {
@@ -2825,11 +2825,43 @@ ul.player-gift-right>li{float:none!important;flex:0 0 auto!important}
 
     let adGuardState = { ad: true, rec: true };
 
+    // ---------- 开屏贴片：直接骗过频率闸，不去跳过 ----------
+    // vplayer.js 的 setHasPreAd 只看 localStorage.preadShow：
+    //   showDate 不是今天 → 重置 success/failCount，按配置放行；
+    //   是今天 → failCount > 2 直接放弃；否则再看距 lastShowTime 是否过了 interval、
+    //            今天 success 是否到 count。
+    // 所以进房前先按当天写好「已失败 3 次」，站点连前贴片请求都不会发。
+    // HTML 结构、画面、声音都不出现；sweepAds 的跳过/静音留作兜底（脚本比播放器晚跑时）。
+    const PRE_AD_STORE_KEY = 'preadShow';
+    const PRE_AD_FAIL_COUNT = 3;
+
+    function blockPreRollAd() {
+        try {
+            const today = new Date().toLocaleDateString();
+            let rec = null;
+            try {
+                rec = JSON.parse(localStorage.getItem(PRE_AD_STORE_KEY) || 'null');
+            } catch (e) {
+                rec = null;
+            }
+            const sameDay = !!(rec && typeof rec === 'object' && rec.showDate === today);
+            localStorage.setItem(PRE_AD_STORE_KEY, JSON.stringify({
+                showDate: today,
+                failCount: PRE_AD_FAIL_COUNT,
+                success: sameDay ? parseInt(rec.success, 10) || 0 : 0,
+                replaySuccess: sameDay ? parseInt(rec.replaySuccess, 10) || 0 : 0,
+                lastShowTime: sameDay ? parseInt(rec.lastShowTime, 10) || 0 : 0
+            }));
+        } catch (e) {
+        }
+    }
+
     function applyAdGuardSettings(settings) {
         adGuardState = {
             ad: !settings || settings.enableAdBlock !== false,
             rec: !settings || settings.enablePresenterRec !== false
         };
+        if (adGuardState.ad) blockPreRollAd();
         let el = document.getElementById('hlo-ad-guard-styles');
         if (!el) {
             el = document.createElement('style');
@@ -3211,10 +3243,38 @@ ul.player-gift-right>li{float:none!important;flex:0 0 auto!important}
         log('initialized', settings);
     }
 
-    // 配色先走：只读一次 GM 存储 + 挂个 class，这样其余功能开跑前样式已就位
-    applyThemeEarly();
-    // 广告拦截也尽早：hook 住 iframe 的 src，赶在站点赋值之前
-    startAdGuard();
+    // 开屏贴片频率闸：站点在播放器初始化时（实测约 0.3s，早于 DOMContentLoaded）
+    // 就读 localStorage.preadShow，所以这一步放在最前、不等 DOM
+    try {
+        if (loadSettings().enableAdBlock !== false) blockPreRollAd();
+    } catch (e) {
+    }
+
+    // document-start 下根节点可能还没建好；等它出现再挂 DOM 相关的初始化
+    let earlyStarted = false;
+    let rootWatch = null;
+    const startEarly = () => {
+        if (earlyStarted) return;
+        earlyStarted = true;
+        if (rootWatch) {
+            rootWatch.disconnect();
+            rootWatch = null;
+        }
+        // 配色先走：只读一次 GM 存储 + 挂个 class，这样其余功能开跑前样式已就位
+        applyThemeEarly();
+        // 广告拦截也尽早：hook 住 iframe 的 src，赶在站点赋值之前
+        startAdGuard();
+    };
+    if (document.documentElement) {
+        startEarly();
+    } else {
+        rootWatch = new MutationObserver(() => {
+            if (document.documentElement) startEarly();
+        });
+        rootWatch.observe(document, { childList: true, subtree: true });
+        // 兜底：DOMContentLoaded 时根节点一定在了
+        document.addEventListener('DOMContentLoaded', startEarly, { once: true });
+    }
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', () => setTimeout(main, 150));
